@@ -26,6 +26,29 @@ Two parts, Windows only:
   extension's files when it starts).
 - Code: `app/updater.ps1` (loaded by `downloader.ps1`).
 - "Update downloader" (bottom left) still updates only yt-dlp.
+- NetFree blocks the repo zip on some computers (HTTP 418), so "Update this app" cannot work there.
+  For those: send a zip of the whole folder and run `Install or Update.bat` (`app/install.ps1`).
+  It finds the app already on the computer (the folder Chrome loads the button from, else the
+  registry helper path, else the Desktop icon), copies the new files over it in place, and from
+  `app/tools` copies only `yt-dlp.exe` when the zip's one is newer. Nothing is deleted. Then it
+  re-registers the helper, opens the app and says whether Chrome needs a restart or the button
+  has to be added / switched on again.
+
+## Keeping yt-dlp fresh (v18)
+YouTube changes its player every few weeks and an old yt-dlp then fails on every video
+("challenge solving failed", "Only images are available", "Requested format is not available").
+November 2026 was such a break; yt-dlp fixed it in 2026.11.23.
+- When a download fails with those signs, the app updates yt-dlp by itself and runs the download
+  again (once; at most one update try per 6 hours).
+- About once a week, a few seconds after the app opens and only when nothing is downloading, it
+  looks for a newer yt-dlp quietly (`app/tool-check.txt` holds the last date).
+- First way: `yt-dlp -U`. If that fails: download `yt-dlp.exe` from the latest release next to the
+  old one, check it is a real program, swap them (the old one is put back if the swap fails).
+- If both ways fail, a message offers to open the release page in the browser (so NetFree can be
+  asked to approve it).
+- Two more retries were added to the list of YouTube "clients": `player_js_variant=tv` and `main`.
+- Code: "Keeping the downloader tool fresh" in `app/downloader.ps1`.
+- The zip sent to users can carry a current `app/tools/yt-dlp.exe` (not in git: `app/tools/` is ignored).
 
 ## Download options
 | Button | What it does |
@@ -35,7 +58,7 @@ Two parts, Windows only:
 | **Best sound** | YouTube's own best stream kept as is (.opus or .m4a), no re-encode. |
 
 Saves to `Downloads\Video Downloads` (can change in the app).
-If YouTube refuses, the app retries with up to 6 different YouTube "clients" by itself.
+If YouTube refuses, the app retries with up to 8 different ways to read YouTube by itself.
 It spots NetFree blocks (HTTP 418) and says "not approved" in plain words.
 
 ## Install and load

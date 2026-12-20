@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$AppVersion = '17'
+$AppVersion = '18'
 $AppDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ToolsDir = Join-Path $AppDir 'tools'
 $YtDlp    = Join-Path $ToolsDir 'yt-dlp.exe'
@@ -522,6 +522,16 @@ $script:busy      = $false    # anything running (downloads, setup, update) - up
 $script:popups    = New-Object System.Collections.ArrayList
 $script:popupOpen = $false
 
+# The downloader tool (yt-dlp) and its own updates - see "Keeping the downloader tool fresh"
+$ToolUrl       = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+$ToolPage      = 'https://github.com/yt-dlp/yt-dlp/releases/latest'
+$ToolCheckFile = Join-Path $AppDir 'tool-check.txt'
+$script:toolUpdate       = 'idle'    # idle / wanted / running / done
+$script:toolUpdateAt     = Get-Date
+$script:toolUpdateFailed = $false
+$script:toolGen          = 0         # goes up each time a newer tool really arrived
+$script:toolJob          = $null     # the "Update" line in the list while it runs
+
 $LogsDir = Join-Path $AppDir 'logs'
 $RunDir  = Join-Path $AppDir 'run'      # a private copy of the YouTube pass for each running download
 
@@ -639,6 +649,7 @@ function Show-NextPopup {
             switch ($p.Action) {
                 'log'    { Open-Log $p.D }
                 'signin' { Start-SignInRetry $p.D }
+                'url'    { try { Start-Process ([string]$p.D) } catch {} }
             }
         }
     } finally { $script:popupOpen = $false }
@@ -684,6 +695,8 @@ function New-Download([string]$url, [string]$kind, [string]$jobId = '', [string]
         StartTime = (Get-Date); LastOutput = (Get-Date)
         Attempt = 0; BaseArgs = @(); BaseArgsPlain = @(); TriedPlain = $false; Refreshed = $false
         CookieCopy = ''; WorkDir = ''
+        YtChanged = $false; ToolGen = 0; WaitUpdate = $false; Again = $false
+        Updated = $false; Auto = $false; Web = $null; TimedOut = $false; ToolStamp = ''
     }
     if ($kind -eq 'update') { $d.Mode = 'update' }
     $name = $url
@@ -804,6 +817,8 @@ function Initialize-Download($d) {
     $d.BaseArgsPlain = @($argList)
     $d.BaseArgs = @($argList) + @(Get-RunCookieArgs $d $passArgs)
     $d.Attempt = 0
+    $d.YtChanged = $false
+    $d.ToolGen = $script:toolGen
 }
 
 function Start-YtDlp($d, [string[]]$argList, [bool]$append = $false) {
@@ -868,7 +883,7 @@ function Start-YtDlp($d, [string[]]$argList, [bool]$append = $false) {
 
 function Start-Attempt($d) {
     $a = @($d.BaseArgs) + @($script:clientTries[$d.Attempt]) + @($d.Url)
-    Start-YtDlp $d $a ($d.Attempt -gt 0)
+    Start-YtDlp $d $a ($d.Attempt -gt 0 -or $d.Again)
 }
 
 # A download ended (done, failed or stopped): tidy up and color its line
@@ -926,7 +941,10 @@ function Handle-Line($d, [string]$line) {
         }
         return
     }
-    if ($d.Mode -eq 'update') { $txtLog.AppendText($line + "`r`n") }
+    if ($d.Mode -eq 'update') {
+        if (-not $d.Auto) { $txtLog.AppendText($line + "`r`n") }
+        if ($line -match '^Updated yt-dlp to') { $d.Updated = $true }
+    }
 
     # Show the video's name in the list as soon as yt-dlp knows it
     if ($line -match '^\[download\] Destination: (.+)$' -or $line -match '^\[Merger\] Merging formats into "(.+)"$') {
@@ -952,6 +970,9 @@ function Handle-Line($d, [string]$line) {
         }
         return
     }
+
+    # Signs that YouTube changed its pages and the downloader tool is too old for it
+    if ($line -match 'challenge solving failed|Only images are available|nsig extraction failed|Signature extraction failed') { $d.YtChanged = $true }
 
     $step = ''
     if ($line -match '^ERROR:') { $d.LastErr = $line }
@@ -1195,12 +1216,22 @@ function Complete-Run($d) {
         Write-Status $d 'failed' 'Stopped in the Video Downloader window.'
         try { $d.Row.SubItems[2].Text = 'Stopped.' } catch {}
         Complete-Download $d 'stopped'
+        if ($d.Mode -eq 'update') { $script:toolUpdateFailed = $true; Complete-ToolUpdate }
         return
     }
 
     if ($d.Mode -eq 'update') {
-        if ($code -eq 0) { Write-Status $d 'done' 'Update finished.' 100; $lblStatus.Text = 'Update finished.'; Complete-Download $d 'done' }
-        else { Write-Status $d 'failed' 'Update did not work. See the details below.'; $lblStatus.Text = 'Update did not work. See the details below.'; Complete-Download $d 'failed' }
+        if ($code -eq 0 -and -not $d.LastErr) { Complete-ToolUpdateOk $d }
+        else {
+            # yt-dlp could not update itself (NetFree may block its update page).
+            # Second way: get the tool's file directly, like the first-time setup does.
+            # The quiet weekly look stops here: the big file is only fetched when it is needed
+            # (a download failed because YouTube changed, or 'Update downloader' was clicked).
+            $waiters = @($script:downloads | Where-Object { $_.WaitUpdate }).Count
+            if ($d.Auto -and $waiters -eq 0) { Skip-ToolUpdate $d; return }
+            Write-Status $d 'working' 'Trying another way to update...'
+            Start-DirectToolDownload $d
+        }
         return
     }
 
@@ -1242,6 +1273,16 @@ function Complete-Run($d) {
         return
     }
 
+    # YouTube changed something and the downloader tool is too old for it:
+    # the app updates the tool by itself and tries this download again.
+    if ($d.YtChanged -and (Request-ToolUpdate $d)) { return }
+
+    Complete-Failed $d
+}
+
+# A download failed for good: say why in the list, in the Chrome box and (from the app) in a message
+function Complete-Failed($d) {
+    $fromApp = -not $d.FromButton
     if ($d.LastErr -match 'not a bot|Sign in to confirm') {
         Write-Status $d 'failed' 'YouTube asked to confirm you are not a robot. Reload this page, then click the button again.'
         Complete-Download $d 'failed'
@@ -1258,6 +1299,14 @@ function Complete-Run($d) {
         }
         return
     }
+    if ($d.YtChanged) {
+        $t = 'YouTube changed something and the downloader has no fix for it yet. Try again tomorrow.'
+        if ($script:toolUpdateFailed) { $t = "YouTube changed something and the downloader could not update itself. Click 'Update downloader', then try again." }
+        Write-Status $d 'failed' $t
+        Complete-Download $d 'failed'
+        if ($fromApp) { Add-Popup ("The download did not work:`n$($d.Url)`n`n$t`n`nOpen the details file (to send for help)?") 'YesNo' 'log' $d }
+        return
+    }
     $why = Get-ShortError $d
     if ($why) { Write-Status $d 'failed' "Download failed: $why" }
     else { Write-Status $d 'failed' 'Download failed. See the Video Downloader window for the reason.' }
@@ -1272,6 +1321,257 @@ function Complete-Run($d) {
         $msg += "`n`nOpen the details file (to send for help)?"
         Add-Popup $msg 'YesNo' 'log' $d
     }
+}
+
+# ---------- Keeping the downloader tool fresh ----------
+# YouTube changes its pages every few weeks. When the tool (yt-dlp) is too old for the newest
+# change, every download fails ("challenge solving failed", "only images are available").
+# So the app looks for a newer tool by itself: about once a week when it opens, and right away
+# when a download fails that way - then it tries that download again with the newer tool.
+# First way: yt-dlp updates itself. If that is blocked, second way: get the file directly.
+
+function Save-ToolCheck {
+    try { Set-Content -Path $ToolCheckFile -Value ((Get-Date).ToString('yyyy-MM-dd')) } catch {}
+}
+
+# The tool's version, read from the file itself (like 2026.12.12). Nothing when it cannot be read.
+function Get-ToolVersion([string]$path) {
+    try {
+        $v = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion
+        if ($v -match '(\d{4})\.(\d+)\.(\d+)') { return [version]("$($Matches[1]).$($Matches[2]).$($Matches[3])") }
+    } catch {}
+    return $null
+}
+
+# Size and time of the tool's file: it changes when a newer tool arrived
+function Get-ToolStamp {
+    try { $f = Get-Item -LiteralPath $YtDlp -ErrorAction Stop; return ('' + $f.Length + '|' + $f.LastWriteTimeUtc.Ticks) } catch {}
+    return ''
+}
+
+# Is this file really a Windows program of a sensible size? (not a NetFree block page)
+function Test-ToolFile([string]$path) {
+    try {
+        if ((Get-Item -LiteralPath $path).Length -lt 5MB) { return $false }
+        $fs = [System.IO.File]::OpenRead($path)
+        try { $a = $fs.ReadByte(); $b = $fs.ReadByte() } finally { $fs.Dispose() }
+        return ($a -eq 0x4D -and $b -eq 0x5A)   # "MZ"
+    } catch {}
+    return $false
+}
+
+# Put a waiting sign on a failed download so it runs again from the start
+function Reset-ForRetry($d, [string]$text) {
+    if ($d.Log) { try { $d.Log.WriteLine($text) } catch {} }
+    $d.State = 'waiting'
+    $d.Again = $true
+    $d.TriedPlain = $false
+    $d.Percent = -1
+    Write-Status $d 'working' $text
+    Update-Busy
+}
+
+# A download failed because YouTube changed. Returns $true when it now waits for a newer tool
+# (or runs again with one that just arrived); $false when there is nothing more to try.
+function Request-ToolUpdate($d) {
+    if ($d.ToolGen -lt $script:toolGen) {
+        Reset-ForRetry $d 'Trying again with the updated downloader...'
+        return $true
+    }
+    # Looked for a newer tool a short while ago already
+    if ($script:toolUpdate -eq 'done' -and ((Get-Date) - $script:toolUpdateAt).TotalHours -lt 6) { return $false }
+    if ($script:toolUpdate -eq 'idle' -or $script:toolUpdate -eq 'done') { $script:toolUpdate = 'wanted' }
+    $d.WaitUpdate = $true
+    Reset-ForRetry $d 'YouTube changed something. Updating the downloader, then trying again...'
+    return $true
+}
+
+function Start-ToolUpdate([bool]$auto) {
+    $script:toolUpdate = 'running'
+    $lblStatus.Text = 'Updating the downloader...'
+    $d = New-Download '' 'update'
+    $d.Auto = $auto
+    $d.ToolStamp = Get-ToolStamp
+    $script:toolJob = $d
+    Start-YtDlp $d @('-U', '--no-check-certificate')
+    # yt-dlp.exe missing: Start-YtDlp already said so and closed the line
+    if ($d.State -ne 'running') { $script:toolUpdateFailed = $true; Complete-ToolUpdate }
+}
+
+# The quiet weekly look could not reach the update page. Say nothing, try again next week.
+# The state goes back to 'idle', so a download that needs a newer tool still gets the full try.
+function Skip-ToolUpdate($d) {
+    Save-ToolCheck
+    Write-Status $d 'failed' 'Could not look for a newer downloader now. It will try again by itself.'
+    Complete-Download $d 'stopped'
+    $script:toolJob = $null
+    $script:toolUpdate = 'idle'
+}
+
+# Called by the timer: starts a wanted update once the running downloads are finished,
+# and stops an update that has been stuck with no sign of life
+function Step-ToolUpdate {
+    if ($script:toolUpdate -eq 'wanted') {
+        if ($script:hold -or $script:installing -or -not (Test-ToolsReady)) { return }
+        if (@(Get-Running).Count -gt 0) { return }
+        Start-ToolUpdate $true
+        return
+    }
+    if ($script:toolUpdate -eq 'running' -and $script:toolJob) {
+        $j = $script:toolJob
+        if ($j.State -ne 'running' -or $j.Stopped -or $j.TimedOut) { return }
+        $idle = ((Get-Date) - $j.LastOutput).TotalSeconds
+        # Stuck with no sign of life. A stuck first way (yt-dlp updating itself, which shows
+        # nothing while it gets its file, so it gets 5 minutes) is ended and goes on to the
+        # second way; a stuck second way (90 seconds with no new data) ends as "did not work".
+        if ($j.Web) {
+            if ($idle -lt 90) { return }
+            $j.TimedOut = $true
+            try { $j.Web.CancelAsync() } catch {}
+        } elseif ($j.Proc -ne $null -and -not $j.Proc.HasExited) {
+            if ($idle -lt 300) { return }
+            if ($j.Log) { try { $j.Log.WriteLine('No answer for 5 minutes. Ending this try.') } catch {} }
+            try { Start-Process taskkill.exe -ArgumentList ('/F /T /PID ' + $j.Proc.Id) -WindowStyle Hidden } catch {}
+            $j.LastOutput = Get-Date
+        }
+    }
+}
+
+# The update ended (well or not). Downloads that waited for it either start again by
+# themselves (a newer tool arrived) or get their final "failed" message.
+function Complete-ToolUpdate {
+    $script:toolUpdate = 'done'
+    $script:toolUpdateAt = Get-Date
+    $script:toolJob = $null
+    foreach ($w in @($script:downloads | Where-Object { $_.WaitUpdate })) {
+        $w.WaitUpdate = $false
+        if ($w.State -ne 'waiting') { continue }
+        if ($w.ToolGen -lt $script:toolGen) { continue }
+        Complete-Failed $w
+    }
+}
+
+function Complete-ToolUpdateOk($d) {
+    Save-ToolCheck
+    $script:toolUpdateFailed = $false
+    $text = 'The downloader is already the newest.'
+    # A newer tool arrived when yt-dlp said so, or when its file is not the one from before
+    if (-not $d.Updated -and $d.ToolStamp -and (Get-ToolStamp) -ne $d.ToolStamp) { $d.Updated = $true }
+    if ($d.Updated) { $script:toolGen++; $text = 'Update finished.' }
+    Write-Status $d 'done' $text 100
+    $lblStatus.Text = $text
+    Complete-Download $d 'done'
+    Complete-ToolUpdate
+}
+
+function Stop-ToolUpdate($d, [string]$details) {
+    $script:toolUpdateFailed = $true
+    if ($details) {
+        $txtLog.AppendText($details + "`r`n")
+        if ($d.Log) { try { $d.Log.WriteLine('Update: ' + $details) } catch {} }
+    }
+    Write-Status $d 'failed' 'Update did not work. See the details below.'
+    $lblStatus.Text = 'Update did not work. See the details below.'
+    $waited = @($script:downloads | Where-Object { $_.WaitUpdate }).Count
+    Complete-Download $d 'failed'
+    Complete-ToolUpdate
+    # The quiet weekly look says nothing; a click on the button or a waiting download does
+    if (-not $d.Auto -or $waited -gt 0) {
+        Add-Popup ("The downloader could not update itself.`n`n" +
+                   "If NetFree blocks the update page, it has to be approved one time. Open that page in your browser now?`n" +
+                   "(If NetFree shows a block page there, click its button to send it for review. When it is approved, click 'Update downloader'.)") 'YesNo' 'url' $ToolPage
+    }
+}
+
+# Second way to update: download the newest yt-dlp.exe next to the old one, check it, swap them
+function Start-DirectToolDownload($d) {
+    $new = Join-Path $ToolsDir 'yt-dlp.new.exe'
+    try {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        $d.LastOutput = Get-Date
+        $wc = New-Object System.Net.WebClient
+        $d.Web = $wc
+        $wc.Add_DownloadProgressChanged({
+            param($s, $e)
+            $j = $script:toolJob
+            if ($j) {
+                $j.LastOutput = Get-Date
+                Write-Status $j 'working' ('Getting the newest downloader... ' + [math]::Round($e.BytesReceived / 1MB) + ' MB')
+            }
+        })
+        $wc.Add_DownloadFileCompleted({
+            param($s, $e)
+            $s.Dispose()
+            Complete-DirectToolDownload $e
+        })
+        $wc.DownloadFileAsync([Uri]$ToolUrl, $new)
+    } catch {
+        $d.Web = $null
+        Stop-ToolUpdate $d $_.Exception.Message
+    }
+}
+
+function Complete-DirectToolDownload($e) {
+    $d = $script:toolJob
+    if (-not $d) { return }
+    $d.Web = $null
+    $new = Join-Path $ToolsDir 'yt-dlp.new.exe'
+    if ($d.TimedOut -and -not $d.Stopped) {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        Stop-ToolUpdate $d 'No answer from the update page for 90 seconds.'
+        return
+    }
+    if ($e.Cancelled -or $d.Stopped) {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        $script:toolUpdateFailed = $true
+        try { $d.Row.SubItems[2].Text = 'Stopped.' } catch {}
+        Complete-Download $d 'stopped'
+        Complete-ToolUpdate
+        return
+    }
+    if ($e.Error) {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        $err = $e.Error.ToString()
+        if (-not $script:relaxedCerts -and ($err -match 'SSL|TLS|trust|certificate')) {
+            Enable-RelaxedCerts
+            Start-DirectToolDownload $d
+            return
+        }
+        Stop-ToolUpdate $d $e.Error.Message
+        return
+    }
+    try {
+        if (-not (Test-ToolFile $new)) { throw 'The file that arrived is not the downloader (NetFree may have blocked it).' }
+        $same = $false
+        if (Test-Path -LiteralPath $YtDlp) {
+            $vNew = Get-ToolVersion $new
+            $vOld = Get-ToolVersion $YtDlp
+            if ($vNew -and $vOld) { $same = ($vNew -le $vOld) }
+            else { $same = ((Get-FileHash -LiteralPath $new).Hash -eq (Get-FileHash -LiteralPath $YtDlp).Hash) }
+        }
+        if ($same) {
+            Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        } else {
+            $old = Join-Path $ToolsDir 'yt-dlp.old.exe'
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $YtDlp) { Move-Item -LiteralPath $YtDlp -Destination $old -Force -ErrorAction Stop }
+            try {
+                Move-Item -LiteralPath $new -Destination $YtDlp -Force -ErrorAction Stop
+            } catch {
+                # Put the old tool back so downloads keep working as before
+                if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $YtDlp -Force -ErrorAction SilentlyContinue }
+                throw
+            }
+            Unblock-File -LiteralPath $YtDlp -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            $d.Updated = $true
+        }
+    } catch {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        Stop-ToolUpdate $d $_.Exception.Message
+        return
+    }
+    Complete-ToolUpdateOk $d
 }
 
 # After the in-app sign-in, try the same download again
@@ -1294,7 +1594,8 @@ function Start-Waiting {
     if ($waiting.Count -eq 0) { return }
     if (-not (Test-ToolsReady)) { return }
     $updating = @(Get-Running | Where-Object { $_.Mode -eq 'update' }).Count -gt 0
-    if ($updating) { return }
+    if ($updating -or $script:toolUpdate -eq 'wanted' -or $script:toolUpdate -eq 'running') { return }
+    $waiting = @($waiting | Where-Object { $_.Mode -eq 'download' })
     $free = [int]$numMax.Value - @(Get-Running).Count
     foreach ($d in $waiting) {
         if ($free -le 0) {
@@ -1354,6 +1655,7 @@ $timer.Add_Tick({
                 while ($d.Queue.TryDequeue([ref]$line)) { Handle-Line $d $line }
                 Complete-Run $d
             }
+            Step-ToolUpdate
             Start-Waiting
             Update-Summary
             $active = @(Get-Active).Count -gt 0
@@ -1515,6 +1817,10 @@ $form.Add_Shown({
 $script:clientTries = @(
     @('--extractor-args', 'youtube:player_client=web'),
     @(),
+    # YouTube has several copies of its player. When the tool cannot read one copy
+    # (the November 2026 break), another copy often still works.
+    @('--extractor-args', 'youtube:player_js_variant=tv'),
+    @('--extractor-args', 'youtube:player_js_variant=main'),
     @('--extractor-args', 'youtube:player_client=web_safari'),
     @('--extractor-args', 'youtube:player_client=tv'),
     @('--extractor-args', 'youtube:player_client=web_embedded'),
@@ -1632,6 +1938,11 @@ function Stop-Download($d) {
         Complete-Download $d 'stopped'
         return
     }
+    if ($d.State -eq 'running' -and $d.Web) {
+        $d.Stopped = $true
+        try { $d.Web.CancelAsync() } catch {}
+        return
+    }
     if ($d.State -eq 'running' -and $d.Proc -ne $null -and -not $d.Proc.HasExited) {
         $d.Stopped = $true
         if ($d.Log) { try { $d.Log.WriteLine("STOPPED by user. Last step: " + $d.Step) } catch {} }
@@ -1680,7 +1991,7 @@ $btnOpen.Add_Click({
 # Every link in the box becomes its own download. They all start (up to the number
 # set in "Downloads at the same time"); the rest wait for a free spot.
 $btnDownload.Add_Click({
-    if (@(Get-Running | Where-Object { $_.Mode -eq 'update' }).Count -gt 0) {
+    if (@(Get-Running | Where-Object { $_.Mode -eq 'update' -and -not $_.Auto }).Count -gt 0) {
         [System.Windows.Forms.MessageBox]::Show('Please wait until the update finishes.', 'Video Downloader') | Out-Null
         return
     }
@@ -1753,10 +2064,9 @@ $btnUpdate.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('Please wait until the downloads finish.', 'Video Downloader') | Out-Null
         return
     }
-    $lblStatus.Text = 'Updating...'
+    if ($script:toolUpdate -eq 'running') { return }
     $txtLog.Clear()
-    $d = New-Download '' 'update'
-    Start-YtDlp $d @('-U', '--no-check-certificate')
+    Start-ToolUpdate $false
 })
 
 $form.Add_FormClosing({
@@ -1836,6 +2146,30 @@ $jobTimer.Add_Tick({
         if ($wasIdle) { $form.TopMost = $true; $form.Activate(); $form.TopMost = $false }
     } catch {}
 })
+# Look for a newer downloader tool by itself, about once a week, a few seconds after the app opens.
+# Quiet: no message if there is none or if the look fails. It waits for a moment with no downloads.
+$toolTimer = New-Object System.Windows.Forms.Timer
+$toolTimer.Interval = 8000
+$toolTimer.Add_Tick({
+    $toolTimer.Stop()
+    if ($script:toolUpdate -ne 'idle') { return }
+    # Busy (a download just came from Chrome, or setup is running): look again in a minute
+    if ($script:hold -or $script:installing -or -not (Test-ToolsReady) -or @(Get-Active).Count -gt 0) {
+        $toolTimer.Interval = 60000
+        $toolTimer.Start()
+        return
+    }
+    $due = $true
+    try {
+        if (Test-Path $ToolCheckFile) {
+            $last = [datetime]::ParseExact((Get-Content -Path $ToolCheckFile -Raw).Trim(), 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+            $due = ((Get-Date) - $last).TotalDays -ge 7
+        }
+    } catch {}
+    if ($due) { $script:toolUpdate = 'wanted' }
+})
+$form.Add_Shown({ $toolTimer.Start() })
+
 $jobTimer.Start()
 $timer.Start()
 

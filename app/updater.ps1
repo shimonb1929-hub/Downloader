@@ -74,7 +74,7 @@ function Complete-AppUpdateCheck($e) {
             $lblStatus.Text = 'Could not check for a new version.'
             $txtLog.AppendText($e.Error.Message + "`r`n")
             [System.Windows.Forms.MessageBox]::Show(
-                "Could not reach the update page on GitHub.`n`nCheck your internet and try again later. If NetFree blocks it, ask NetFree to open:`n$UpdateZipUrl`n`nDetails: $($e.Error.Message)",
+                "Could not reach the update page on GitHub.`n`nCheck your internet and try again later.`n`nIf NetFree blocks it: get the new version as a zip file, unpack it, and double-click 'Install or Update.bat' in it. Or ask NetFree to open:`n$UpdateZipUrl`n`nDetails: $($e.Error.Message)",
                 'Video Downloader') | Out-Null
         }
         return

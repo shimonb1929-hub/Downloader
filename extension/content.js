@@ -33,7 +33,7 @@
       return 'The button was updated. Reload this page (F5), then try again.';
     }
     if (/native messaging host not found|forbidden/i.test(e)) {
-      return 'Chrome is not connected to Video Downloader. Double-click "Add Download Button to Chrome.bat" once, then try again.';
+      return 'Chrome is not connected to Video Downloader. Open Video Downloader once, then click again. If it stays, double-click "Add Download Button to Chrome.bat".';
     }
     if (/Native host has exited|Error when communicating/i.test(e)) {
       return 'Video Downloader did not answer. Open it once from its folder, then try again.';
