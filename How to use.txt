@@ -1,6 +1,14 @@
 VIDEO DOWNLOADER - HOW TO USE
 =============================
 
+ALREADY HAVE IT? (getting a new version as a zip file)
+1. Right-click the zip file > "Extract All".
+2. Open the new folder and double-click "Install or Update.bat".
+   It finds your Video Downloader, puts the new files into it and opens it.
+   Your Chrome button, tools, settings and downloads stay as they are.
+3. Close Chrome completely and open it again.
+   You can delete the zip and the new folder after that.
+
 FIRST TIME
 1. Right-click the zip file > "Extract All". (Do not run it from inside the zip.)
 2. Put the "Video Downloader" folder somewhere easy, like Documents or Desktop.
@@ -71,7 +79,14 @@ THE SONG'S PICTURE (MP3 and Best sound)
 IF A DOWNLOAD FAILS
 - Video not approved on NetFree yet: open it in the browser and click
   "send the video for review". Try again after it is approved.
-- If many videos stop working: click "Update downloader" in the app.
+- YouTube changes its pages every few weeks. The app notices this, updates
+  its downloader tool (yt-dlp) by itself and tries the download again.
+  It also looks for a newer tool about once a week when it opens.
+- If it says it could not update itself: click "Update downloader" in the
+  app. If NetFree blocks the update page, the app offers to open that page
+  so you can send it to NetFree for review.
+- The Chrome box says "Chrome is not connected": open Video Downloader
+  once, then click again.
 
 WHAT SETUP DOWNLOADS (into app\tools)
 - yt-dlp.exe   - the downloader
@@ -93,4 +108,7 @@ UPDATING THE APP AND THE CHROME BUTTON
   "Video Downloader Button" on Chrome's Extensions page).
 - Your tools, settings and downloaded files stay as they are.
 - "Update downloader" (bottom left) is different: it updates only yt-dlp,
-  the tool that talks to YouTube. Use it if many videos stop working.
+  the tool that talks to YouTube. The app does this by itself when needed;
+  the button is there if you want to do it by hand.
+- If NetFree blocks "Update this app": get the new version as a zip file
+  and use "Install or Update.bat" (see the top of this page).
