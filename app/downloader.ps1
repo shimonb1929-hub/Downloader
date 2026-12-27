@@ -713,7 +713,7 @@ function New-Download([string]$url, [string]$kind, [string]$jobId = '', [string]
         Attempt = 0; TryIndex = $null; BaseArgs = @(); BaseArgsPlain = @(); TriedPlain = $false; Refreshed = $false
         CookieCopy = ''; WorkDir = ''
         YtChanged = $false; ToolGen = 0; WaitUpdate = $false; Again = $false
-        Updated = $false; Auto = $false; Web = $null; TimedOut = $false; ToolStamp = ''
+        Updated = $false; Auto = $false; Yield = $false; Web = $null; TimedOut = $false; ToolStamp = ''
     }
     if ($kind -eq 'update') { $d.Mode = 'update' }
     $name = $url
@@ -922,7 +922,11 @@ function Complete-Download($d, [string]$state) {
     $d.Proc = $null
     foreach ($r in $d.Readers) { try { $r.PS.Dispose() } catch {} }
     $d.Readers = @()
-    if ($d.Log) { try { $d.Log.Dispose() } catch {}; $d.Log = $null }
+    if ($d.Log) {
+        $sec = [int]((Get-Date) - $d.StartTime).TotalSeconds
+        try { $d.Log.WriteLine("Finished ($state) after $sec seconds in all.") } catch {}
+        try { $d.Log.Dispose() } catch {}; $d.Log = $null
+    }
     if ($d.CookieCopy) { Remove-Item -LiteralPath $d.CookieCopy -Force -ErrorAction SilentlyContinue; $d.CookieCopy = '' }
     if ($d.WorkDir -and (Test-Path -LiteralPath $d.WorkDir)) { Remove-Item -LiteralPath $d.WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
     # Keep a copy of the newest details where it always was
@@ -939,7 +943,12 @@ function Complete-Download($d, [string]$state) {
 
 function Handle-Line($d, [string]$line) {
     $d.LastOutput = Get-Date
-    if ($d.Log) { try { $d.Log.WriteLine($line) } catch {} }
+    # Each line gets the seconds since the download was added, so the details file shows
+    # which step takes the time (waiting, reading YouTube, the transfer, converting...).
+    if ($d.Log) {
+        $sec = ($d.LastOutput - $d.StartTime).TotalSeconds.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+        try { $d.Log.WriteLine("[+${sec}s] " + $line) } catch {}
+    }
     if ($line -match '^\[debug\]') { return }
     if ($line -match '^\[PROG\]\s*([\d\.]+)%') {
         $p = [int][math]::Floor([double]$Matches[1])
@@ -1304,6 +1313,17 @@ function Complete-Run($d) {
         return
     }
 
+    if ($d.Mode -eq 'update' -and $d.Yield) {
+        # The quiet weekly look was ended so a download could start right away.
+        # It is not counted as done: it tries again a minute after the downloads finish.
+        Write-Status $d 'failed' 'Paused the look for a newer downloader, so your download can start. It will look again later.'
+        Complete-Download $d 'stopped'
+        $script:toolJob = $null
+        $script:toolUpdate = 'idle'
+        $toolTimer.Interval = 60000
+        $toolTimer.Start()
+        return
+    }
     if ($d.Mode -eq 'update') {
         if ($code -eq 0 -and -not $d.LastErr) { Complete-ToolUpdateOk $d }
         else {
@@ -1678,6 +1698,23 @@ function Start-Waiting {
     $waiting = @($script:downloads | Where-Object { $_.State -eq 'waiting' })
     if ($waiting.Count -eq 0) { return }
     if (-not (Test-ToolsReady)) { return }
+    # The quiet weekly look for a newer downloader never makes a download wait.
+    # (An update that a failed download asked for still runs first: that download needs it.)
+    $needed = @($script:downloads | Where-Object { $_.WaitUpdate }).Count -gt 0
+    if (-not $needed) {
+        if ($script:toolUpdate -eq 'wanted') {
+            $script:toolUpdate = 'idle'
+            $toolTimer.Interval = 60000
+            $toolTimer.Start()
+        }
+        $j = $script:toolJob
+        if ($script:toolUpdate -eq 'running' -and $j -and $j.Auto -and -not $j.Yield -and -not $j.Web -and
+            $j.Proc -ne $null -and -not $j.Proc.HasExited) {
+            $j.Yield = $true
+            if ($j.Log) { try { $j.Log.WriteLine('A download is waiting: ending the weekly look for now.') } catch {} }
+            try { Start-Process taskkill.exe -ArgumentList ('/F /T /PID ' + $j.Proc.Id) -WindowStyle Hidden } catch {}
+        }
+    }
     $updating = @(Get-Running | Where-Object { $_.Mode -eq 'update' }).Count -gt 0
     if ($updating -or $script:toolUpdate -eq 'wanted' -or $script:toolUpdate -eq 'running') { return }
     $waiting = @($waiting | Where-Object { $_.Mode -eq 'download' })
