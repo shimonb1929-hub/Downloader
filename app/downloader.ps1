@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$AppVersion = '18'
+$AppVersion = '19'
 $AppDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ToolsDir = Join-Path $AppDir 'tools'
 $YtDlp    = Join-Path $ToolsDir 'yt-dlp.exe'
@@ -691,7 +691,7 @@ function New-Download([string]$url, [string]$kind, [string]$jobId = '', [string]
         State = 'waiting'; Step = ''; Percent = -1; ShownPct = -2; Title = ''
         Proc = $null; Queue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new(); Readers = @()
         Log = $null; LogPath = ''; LastErr = ''; Stopped = $false
-        NetfreeBlocked = $false; PageStep = $false; Part = 0; LastPct = -1; WantCover = $false; CoverJob = $null
+        NetfreeBlocked = $false; PageStep = $false; Part = 0; LastPct = -1; WantCover = $false; CoverJob = $null; CoverBlocked = $false
         StartTime = (Get-Date); LastOutput = (Get-Date)
         Attempt = 0; BaseArgs = @(); BaseArgsPlain = @(); TriedPlain = $false; Refreshed = $false
         CookieCopy = ''; WorkDir = ''
@@ -802,7 +802,10 @@ function Initialize-Download($d) {
             '--write-thumbnail',
             '-P', ('thumbnail:' + $d.WorkDir),
             '-o', 'thumbnail:cover-%(playlist_index|0)s-%(id)s.%(ext)s',
-            '--print-to-file', 'after_move:%(playlist_index|0)s-%(id)s|%(filepath)s', (Join-Path $d.WorkDir 'final-path.txt')
+            '--print-to-file', 'after_move:%(playlist_index|0)s-%(id)s|%(filepath)s', (Join-Path $d.WorkDir 'final-path.txt'),
+            # Which picture yt-dlp really saved (its web address), so Add-Cover can check it is
+            # this video's own main picture - not a frame from inside the video or anything else.
+            '--print-to-file', 'after_move:%(thumbnails)j', (Join-Path $d.WorkDir 'pictures-%(id)s.json')
         )
     } else {
         $argList += @('--no-write-thumbnail')   # never save the video's picture
@@ -958,6 +961,10 @@ function Handle-Line($d, [string]$line) {
     $blockedNow = $false
     # A blocked picture is not a blocked video: the song still downloads, just without it
     $aboutPicture = ($line -match '^(WARNING: Unable to download video thumbnail|\[info\] .*video thumbnail)')
+    # The video's picture was blocked or failed (not just "does not exist" in that size).
+    # yt-dlp would then try other pictures of the video, like frames from inside it.
+    # No: if the video's own picture is blocked, the song gets NO picture at all.
+    if ($line -match '^WARNING: Unable to download video thumbnail') { $d.CoverBlocked = $true }
     if (-not $aboutPicture -and $d.PageStep -and $line -match 'HTTP Error 418') { $blockedNow = $true }
     if (-not $aboutPicture -and $line -match '^ERROR:.*(HTTP Error 418|Blocked by NetFree)') { $blockedNow = $true }
     if (-not $aboutPicture -and $line -match 'unable to download video data.*418') { $blockedNow = $true }
@@ -1054,6 +1061,7 @@ function Invoke-CoverFfmpeg($d, [string[]]$argList) {
 # ever gets the picture with ITS OWN ID (cover-<number>-<ID>.*). No match = saved without a picture.
 function Add-Cover($d) {
     if (-not $d.WantCover) { return $false }
+    if ($d.CoverBlocked) { Write-CoverLog $d 'none (the video picture was blocked or failed). Saved without a picture.'; return $false }
     try {
         if (-not $d.WorkDir -or -not (Test-Path -LiteralPath $d.WorkDir)) { Write-CoverLog $d 'none (no work folder)'; return $false }
         $pathFile = Join-Path $d.WorkDir 'final-path.txt'
@@ -1079,6 +1087,53 @@ function Add-Cover($d) {
     }
 }
 
+# Where did the saved picture come from? It must be this video's own MAIN picture on YouTube's
+# picture server (i.ytimg.com/vi/<this ID>/maxresdefault, hq720, sddefault, hqdefault, 0,
+# mqdefault or default - all sizes of the same picture). Frames from inside the video
+# (1, 2, 3, hq1, sd1...), other videos' pictures and any other web address = no picture.
+function Test-PictureSource($d, [string]$id) {
+    try {
+        $f = Join-Path $d.WorkDir ('pictures-' + $id + '.json')
+        if (-not (Test-Path -LiteralPath $f)) { Write-CoverLog $d "skipped (picture source unknown for $id). Saved without a picture."; return $false }
+        $line = @([System.IO.File]::ReadAllLines($f) | Where-Object { $_.Trim() }) | Select-Object -Last 1
+        $saved = @(@(ConvertFrom-Json $line) | ForEach-Object { $_ } | Where-Object { $_.filepath })
+        if ($saved.Count -ne 1) { Write-CoverLog $d "skipped (picture source unknown for $id). Saved without a picture."; return $false }
+        $u = [string]$saved[0].url
+        $main = '(maxresdefault|hq720|sddefault|hqdefault|0|mqdefault|default)(_live)?'
+        $pat = '^https://i[0-9]?\.ytimg\.com/vi(_webp)?/' + [regex]::Escape($id) + '/' + $main + '\.(jpg|webp)(\?[^/#]*)?$'
+        if ($u -cnotmatch $pat) { Write-CoverLog $d "skipped (not this video's own main picture: $u). Saved without a picture."; return $false }
+        return $true
+    } catch {
+        Write-CoverLog $d ('skipped (picture source could not be checked): ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+# Is the picture almost all one color (black, white, gray...)? A blocked picture is often
+# replaced by a plain one. Shrinks it to 32x32 and counts pixels of the same color.
+function Test-PlainPicture([string]$path) {
+    try {
+        $img = [System.Drawing.Image]::FromFile($path)
+        try {
+            $bmp = New-Object System.Drawing.Bitmap($img, 32, 32)
+            try {
+                $bins = @{}
+                $sum = 0.0; $sum2 = 0.0
+                for ($y = 0; $y -lt 32; $y++) { for ($x = 0; $x -lt 32; $x++) {
+                    $c = $bmp.GetPixel($x, $y)
+                    $k = [math]::Floor($c.R / 32) * 64 + [math]::Floor($c.G / 32) * 8 + [math]::Floor($c.B / 32)
+                    $bins[$k] = 1 + [int]$bins[$k]
+                    $l = 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B
+                    $sum += $l; $sum2 += $l * $l
+                } }
+                $top = ($bins.Values | Measure-Object -Maximum).Maximum
+                $mean = $sum / 1024; $sd = [math]::Sqrt([math]::Max(0, $sum2 / 1024 - $mean * $mean))
+                return (($top / 1024.0) -ge 0.85 -or $sd -lt 8)
+            } finally { $bmp.Dispose() }
+        } finally { $img.Dispose() }
+    } catch { return $true }   # cannot check it = do not use it
+}
+
 function Add-OneCover($d, [string]$id, [string]$track) {
     $partFile = ''
     try {
@@ -1091,6 +1146,7 @@ function Add-OneCover($d, [string]$id, [string]$track) {
                Select-Object -First 1
         if (-not $pic) { Write-CoverLog $d "none for video $id (NetFree did not let it through, or the video has none). Saved without a picture."; return $false }
         if (-not (Test-PictureFile $pic.FullName)) { Write-CoverLog $d 'skipped (what came back is not a real picture). Saved without a picture.'; return $false }
+        if (-not (Test-PictureSource $d $id)) { return $false }
 
         # 2. The saved file
         if (-not (Test-Path -LiteralPath $track)) { Write-CoverLog $d "skipped (file not found: $track)"; return $false }
@@ -1113,6 +1169,7 @@ function Add-OneCover($d, [string]$id, [string]$track) {
         $shapeOk = $false
         foreach ($r in @((16.0 / 9), (4.0 / 3), (9.0 / 16))) { if ([math]::Abs(($w / [double]$h) / $r - 1) -le 0.03) { $shapeOk = $true } }
         if (-not $shapeOk) { Write-CoverLog $d "skipped (not the shape of a YouTube picture: $w x $h). Saved without a picture."; return $false }
+        if (Test-PlainPicture $jpg) { Write-CoverLog $d 'skipped (picture is almost all one color, like a black or "blocked" picture). Saved without a picture.'; return $false }
 
         # 4. A copy of the song with the picture inside. The sound is copied as is (-c copy).
         $withPic = Join-Path $d.WorkDir ('with-picture-' + $id + $ext)
@@ -2008,6 +2065,15 @@ $btnDownload.Add_Click({
     }
     $kind = 'video'
     if ($rbBest.Checked) { $kind = 'best' } elseif ($rbAudio.Checked) { $kind = 'mp3' }
+    # A YouTube "Mix" (list=RD...) is a list YouTube makes up from its own suggestions.
+    # Never download those: only a video the user picked. A Mix link that also names one
+    # video (watch?v=...&list=RD...) downloads just that video (--no-playlist).
+    $mix = @($links | Where-Object { $_ -match '[?&]list=RD' -and $_ -notmatch '[?&]v=|/shorts/|youtu\.be/' })
+    if ($mix.Count -gt 0) {
+        [System.Windows.Forms.MessageBox]::Show("This is a YouTube Mix (a list of YouTube's own suggestions), so it is not downloaded:`n$($mix -join "`n")`n`nOpen the one video you want and use its link.", 'Video Downloader') | Out-Null
+        $links = @($links | Where-Object { $mix -notcontains $_ })
+        if ($links.Count -eq 0) { return }
+    }
     foreach ($u in $links) { [void](New-Download $u $kind) }
     $txtUrl.Clear()
     Start-Waiting
