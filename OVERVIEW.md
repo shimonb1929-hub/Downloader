@@ -92,3 +92,8 @@ It spots NetFree blocks (HTTP 418) and says "not approved" in plain words.
    v17: the picture file is named with the video's own ID (`cover-<n>-<ID>`) and each saved file is
    matched to its own ID, so a song can never get another video's picture (playlists, two app
    windows, or old leftovers). Each app window uses its own work folders (`run/work-<tag>-<n>`).
+   v19 (strict picture rule): only the video's own MAIN picture from `i.ytimg.com/vi/<ID>/`
+   (maxresdefault/hq720/sddefault/hqdefault/0/mqdefault/default) is used. If that picture is
+   blocked or fails, yt-dlp would try frames from inside the video - now the song gets NO picture.
+   A picture that is almost all one color (black/blank "blocked" picture) is not used.
+   YouTube Mix links (`list=RD...`, YouTube's own suggestions) are refused in the app window.
