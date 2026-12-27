@@ -42,9 +42,13 @@ EVERY TIME
 SEVERAL DOWNLOADS AT THE SAME TIME
 - Up to 3 downloads run at the same time. More wait for a free spot and
   start by themselves.
-- Change the number in "Downloads at the same time" (1 to 6).
-  More at once is faster, but NetFree or YouTube may block more often.
-  If many fail, set it back to 2 or 3.
+- Change the number in "Downloads at the same time" (1 to 15).
+  More at once finishes a long list sooner, but each one gets a share
+  of your internet, and YouTube may block more often. 5 to 8 is good.
+  If many fail, set it back to 3.
+- The app remembers which way of reading YouTube worked last, and new
+  downloads start with that way. So they do not waste time on ways
+  that are blocked right now.
 - To stop one download: click it in the list, then "Stop".
   "Stop" with nothing picked stops all of them.
 - "Details" opens the details file of the line you picked.

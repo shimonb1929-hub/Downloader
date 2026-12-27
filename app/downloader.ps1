@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$AppVersion = '19'
+$AppVersion = '20'
 $AppDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ToolsDir = Join-Path $AppDir 'tools'
 $YtDlp    = Join-Path $ToolsDir 'yt-dlp.exe'
@@ -31,15 +31,32 @@ function Save-Settings {
     try { Set-Content -Path $Settings -Value $script:SaveFolder -Encoding UTF8 } catch {}
 }
 
-# How many downloads run at the same time (3 unless changed in the window)
+# How many downloads run at the same time (3 unless changed in the window, up to 15)
 $MaxSetting = Join-Path $AppDir 'at-once-setting.txt'
 $MaxAtOnce = 3
 try {
     if (Test-Path $MaxSetting) {
         $n = [int]((Get-Content -Path $MaxSetting -Raw).Trim())
-        if ($n -ge 1 -and $n -le 6) { $MaxAtOnce = $n }
+        if ($n -ge 1 -and $n -le 15) { $MaxAtOnce = $n }
     }
 } catch {}
+
+# Which way of reading YouTube worked last time (see $script:clientTries).
+# New downloads start with that way, so they do not lose time on ways that NetFree
+# or YouTube block right now. If it stops working, the next ways are tried as before.
+$GoodWaySetting = Join-Path $AppDir 'good-way-setting.txt'
+$script:goodTry = 0
+try {
+    if (Test-Path $GoodWaySetting) {
+        $n = [int]((Get-Content -Path $GoodWaySetting -Raw).Trim())
+        if ($n -ge 0 -and $n -le 50) { $script:goodTry = $n }
+    }
+} catch {}
+function Save-GoodWay([int]$i) {
+    if ($i -eq $script:goodTry) { return }
+    $script:goodTry = $i
+    try { Set-Content -Path $GoodWaySetting -Value ([string]$i) } catch {}
+}
 function Save-MaxAtOnce {
     try { Set-Content -Path $MaxSetting -Value ([string]$script:MaxAtOnce) } catch {}
 }
@@ -250,12 +267,12 @@ $numMax = New-Object System.Windows.Forms.NumericUpDown
 $numMax.Location = New-Object System.Drawing.Point(555, 435)
 $numMax.Size = New-Object System.Drawing.Size(55, 28)
 $numMax.Minimum = 1
-$numMax.Maximum = 6
+$numMax.Maximum = 15
 $numMax.Value = $MaxAtOnce
 $form.Controls.Add($numMax)
 
 $tips = New-Object System.Windows.Forms.ToolTip
-$tips.SetToolTip($numMax, 'More at once is faster, but NetFree or YouTube may block more often. 3 is a good number.')
+$tips.SetToolTip($numMax, 'Up to 15 at once. More at once finishes a long list sooner, but each one gets a share of your internet, and YouTube may ask "are you a bot" more often. 5 to 8 is a good number.')
 $tips.SetToolTip($chkCover, "MP3 and Best sound only. Puts the video's own picture inside the file, only if NetFree lets the picture through. If not, the song is saved without it.")
 $tips.SetToolTip($btnStop, 'Stops the downloads you picked in the list (or all of them).')
 $tips.SetToolTip($btnDetails, 'Opens the details file of the download you picked in the list.')
@@ -693,7 +710,7 @@ function New-Download([string]$url, [string]$kind, [string]$jobId = '', [string]
         Log = $null; LogPath = ''; LastErr = ''; Stopped = $false
         NetfreeBlocked = $false; PageStep = $false; Part = 0; LastPct = -1; WantCover = $false; CoverJob = $null; CoverBlocked = $false
         StartTime = (Get-Date); LastOutput = (Get-Date)
-        Attempt = 0; BaseArgs = @(); BaseArgsPlain = @(); TriedPlain = $false; Refreshed = $false
+        Attempt = 0; TryIndex = $null; BaseArgs = @(); BaseArgsPlain = @(); TriedPlain = $false; Refreshed = $false
         CookieCopy = ''; WorkDir = ''
         YtChanged = $false; ToolGen = 0; WaitUpdate = $false; Again = $false
         Updated = $false; Auto = $false; Web = $null; TimedOut = $false; ToolStamp = ''
@@ -743,6 +760,7 @@ function Initialize-Download($d) {
         '--socket-timeout', '20',            # do not hang forever on a stuck connection
         '--retries', '3',
         '--fragment-retries', '3',
+        '--concurrent-fragments', '4',       # videos that come in small pieces: 4 pieces at a time
         '-v',                                # full details go to the download's details file
         '--no-playlist',
         '--newline',
@@ -884,8 +902,17 @@ function Start-YtDlp($d, [string[]]$argList, [bool]$append = $false) {
     Update-Busy
 }
 
+# Attempt 0 = the way that worked last time, then the others in order (wrapping around).
+function Get-TryIndex($d) {
+    $n = $script:clientTries.Count
+    $start = [int]$script:goodTry
+    if ($start -lt 0 -or $start -ge $n) { $start = 0 }
+    return (($start + [int]$d.Attempt) % $n)
+}
+
 function Start-Attempt($d) {
-    $a = @($d.BaseArgs) + @($script:clientTries[$d.Attempt]) + @($d.Url)
+    $d.TryIndex = Get-TryIndex $d
+    $a = @($d.BaseArgs) + @($script:clientTries[$d.TryIndex]) + @($d.Url)
     Start-YtDlp $d $a ($d.Attempt -gt 0 -or $d.Again)
 }
 
@@ -1326,6 +1353,7 @@ function Complete-Run($d) {
 
     if ($code -eq 0) {
         $d.Percent = 100
+        if ($null -ne $d.TryIndex) { Save-GoodWay ([int]$d.TryIndex) }   # start the next downloads this way
         if ($d.WantCover) { Start-Cover $d } else { Complete-Done $d $false }
         return
     }
